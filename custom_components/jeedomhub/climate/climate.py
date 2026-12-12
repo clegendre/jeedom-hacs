@@ -65,6 +65,10 @@ class JeedomThermostat(JeedomEntity, ClimateEntity):
             self._attr_hvac_modes.append(HVACMode.OFF)
         self._attr_hvac_mode = HVACMode.HEAT
         self._attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
+        self._attr_preset_modes = list(cfg.get("preset_modes") or [])
+        self._attr_preset_mode = None
+        if self._attr_preset_modes:
+            self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
         self._attr_min_temp = cfg.get("min_temp", 5)
         self._attr_max_temp = cfg.get("max_temp", 30)
         self._attr_target_temperature_step = cfg.get("temp_step", 0.5)
@@ -81,6 +85,17 @@ class JeedomThermostat(JeedomEntity, ClimateEntity):
                 continue
             if cmd_id == state_cmd_id:
                 self._attr_target_temperature = _coerce_float(value)
+        if cmd_id == self._spec.state_cmd_ids.get("preset"):
+            mode = str(value or "").strip()
+            normalized = mode.casefold()
+            if normalized in ("off", "arrêt", "arret"):
+                self._attr_hvac_mode = HVACMode.OFF
+                self._attr_preset_mode = None
+            elif normalized not in ("", "aucun", "none"):
+                mapped = _map_jeedom_preset(mode)
+                if mapped in self._attr_preset_modes:
+                    self._attr_preset_mode = mapped
+                    self._attr_hvac_mode = HVACMode.HEAT
         self._safe_write_ha_state()
 
     async def async_set_temperature(self, **kwargs) -> None:
@@ -91,6 +106,19 @@ class JeedomThermostat(JeedomEntity, ClimateEntity):
         if cmd_id is None:
             return
         await self._hub.api.async_exec_cmd(int(cmd_id), value=str(temperature), options={"slider": str(temperature)})
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        payload = (self._spec.action_config.get("preset") or {}).get(preset_mode)
+        if payload and payload.get("cmd_id") is not None:
+            await self._hub.api.async_exec_cmd(int(payload["cmd_id"]), value=payload.get("value"))
+
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        if hvac_mode not in (HVACMode.HEAT, HVACMode.OFF):
+            return
+        mapping = self._spec.action_config.get("mode") or {}
+        payload = mapping.get("heat" if hvac_mode == HVACMode.HEAT else "off")
+        if payload and payload.get("cmd_id") is not None:
+            await self._hub.api.async_exec_cmd(int(payload["cmd_id"]), value=payload.get("value"))
 
     def _select_setpoint_cmd_id(self) -> int | None:
         cfg = self._spec.action_config
@@ -112,6 +140,9 @@ class JeedomThermostat(JeedomEntity, ClimateEntity):
         cur = state.attributes.get("current_temperature")
         if cur is not None:
             self._attr_current_temperature = _coerce_float(cur)
+        preset = state.attributes.get("preset_mode")
+        if preset in self._attr_preset_modes:
+            self._attr_preset_mode = preset
 
 
 class JeedomPilotClimate(JeedomEntity, ClimateEntity):
@@ -175,6 +206,16 @@ class JeedomPilotClimate(JeedomEntity, ClimateEntity):
         cur = state.attributes.get("current_temperature")
         if cur is not None:
             self._attr_current_temperature = _coerce_float(cur)
+
+
+def _map_jeedom_preset(value: str) -> str:
+    mapping = {
+        "normal": "home", "nuit": "sleep", "absent": "away",
+        "absence": "away", "eco": "eco", "comfort": "comfort",
+        "confort": "comfort", "hors gel": "Hors gel",
+        "hors-gel": "Hors gel",
+    }
+    return mapping.get(value.strip().casefold(), value)
 
 
 def _coerce_float(value) -> float | None:

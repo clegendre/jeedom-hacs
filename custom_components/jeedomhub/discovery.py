@@ -735,6 +735,20 @@ def build_alarm_control_panel_yaml(
     return item
 
 
+def detect_thermostat_lock(eqlogic: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Detect thermostat lock state and lock/unlock actions."""
+    found = {}
+    for cmd in (eqlogic.get("cmds") or {}).values():
+        gt = (cmd.get("generic_type") or "").strip().upper()
+        if cmd.get("type") == "info" and gt in ("THERMOSTAT_LOCK", "THERMOSTAT_LOCK_STATE"):
+            found["state_cmd"] = cmd
+        elif cmd.get("type") == "action" and gt == "THERMOSTAT_SET_LOCK":
+            found["on_cmd"] = cmd
+        elif cmd.get("type") == "action" and gt == "THERMOSTAT_SET_UNLOCK":
+            found["off_cmd"] = cmd
+    return found if len(found) == 3 else None
+
+
 def detect_switch(eqlogic: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     infos = []
     actions = []
@@ -817,6 +831,21 @@ def build_switch_yaml(eqlogic: Dict[str, Any], rule: Optional[Dict[str, Any]], c
     item["device"] = {k: v for k, v in item["device"].items() if v}
     item = {k: v for k, v in item.items() if v is not None}
     return item
+
+
+def build_thermostat_lock_yaml(eqlogic: Dict[str, Any], rule: Optional[Dict[str, Any]], config: DiscoveryConfig) -> Optional[Dict[str, Any]]:
+    detected = detect_thermostat_lock(eqlogic)
+    if not detected or any(not allows_cmd(rule, cmd, config) for cmd in detected.values()):
+        return None
+    eq_id = int(eqlogic["id"])
+    eq_name = (rule.get("device_name") if rule else None) or eqlogic.get("name", f"Jeedom {eq_id}")
+    dslug = device_slug(eqlogic, rule)
+    return {
+        "name": f"{eq_name} Verrouillage",
+        "unique_id": f"jeedom_{eq_id}_thermostat_lock",
+        "icon": "mdi:lock",
+        "device": {"identifiers": [f"jeedom_{dslug}"], "name": eq_name},
+    }
 
 
 def _water_heater_on_mode(modes: list[str]) -> str:
@@ -1174,6 +1203,8 @@ def detect_climate(eqlogic: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     target_temp_states: Dict[str, Dict[str, Any]] = {}
     set_temp_cmds: Dict[str, Dict[str, Any]] = {}
     setpoint_kind = None
+    mode_state_cmd = None
+    mode_action_cmds: Dict[str, Dict[str, Any]] = {}
 
     for cmd in cmds:
         if is_node_mgmt_cmd(cmd) or is_scene_id_cmd(cmd):
@@ -1182,6 +1213,12 @@ def detect_climate(eqlogic: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         lid = (cmd.get("logicalId") or "").lower()
         name = (cmd.get("name") or "").lower()
         kind = _setpoint_kind(cmd)
+        if cmd.get("type") == "info" and gt == "THERMOSTAT_MODE":
+            mode_state_cmd = cmd
+        if cmd.get("type") == "action" and gt == "THERMOSTAT_SET_MODE":
+            mode_name = str(cmd.get("name") or "").strip()
+            if mode_name:
+                mode_action_cmds[mode_name] = cmd
 
         if cmd.get("type") == "info" and cmd.get("subType") == "numeric":
             if gt == "THERMOSTAT_TEMPERATURE":
@@ -1216,6 +1253,8 @@ def detect_climate(eqlogic: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "set_temp_cmds": set_temp_cmds,
         "target_temp_state_cmds": target_temp_states,
         "setpoint_kind": setpoint_kind,
+        "mode_state_cmd": mode_state_cmd,
+        "mode_action_cmds": mode_action_cmds,
     }
 
 
@@ -1565,6 +1604,13 @@ def build_pilot_climate_yaml(eqlogic: Dict[str, Any], rule: Optional[Dict[str, A
     return item
 
 
+def _ha_thermostat_preset(name: str) -> str:
+    mapping = {"normal": "home", "nuit": "sleep", "absent": "away",
+               "absence": "away", "eco": "eco", "comfort": "comfort",
+               "confort": "comfort", "hors gel": "Hors gel", "hors-gel": "Hors gel"}
+    return mapping.get(name.strip().casefold(), name)
+
+
 def build_climate_yaml(eqlogic: Dict[str, Any], rule: Optional[Dict[str, Any]], config: DiscoveryConfig) -> Optional[Dict[str, Any]]:
     detected = detect_climate(eqlogic)
     if not detected:
@@ -1586,6 +1632,12 @@ def build_climate_yaml(eqlogic: Dict[str, Any], rule: Optional[Dict[str, Any]], 
         "name": base_name,
         "unique_id": f"jeedom_{eq_id}_climate",
         "modes": ["off", "heat"],
+        "preset_modes": list(dict.fromkeys(
+            _ha_thermostat_preset(name)
+            for name, cmd in (detected.get("mode_action_cmds") or {}).items()
+            if name.strip().casefold() not in ("off", "arrêt", "arret")
+            and allows_cmd(rule, cmd, config)
+        )),
         "device": {
             "identifiers": [f"jeedom_{dslug}"],
             "name": base_name,
@@ -1643,6 +1695,9 @@ def generate_entity_doc(eqlogic_store: Dict[int, Dict[str, Any]], config: Discov
             if acp:
                 alarm_control_panels.append(acp)
         elif forced == "climate":
+            lock_item = build_thermostat_lock_yaml(eq, rule, config)
+            if lock_item:
+                switches.append(lock_item)
             pcl = build_pilot_climate_yaml(eq, rule, config)
             if pcl:
                 climates.append(pcl)
@@ -1690,6 +1745,9 @@ def generate_entity_doc(eqlogic_store: Dict[int, Dict[str, Any]], config: Discov
                     climates.append(climate)
                     has_climate = True
 
+            lock_item = build_thermostat_lock_yaml(eq, rule, config)
+            if lock_item:
+                switches.append(lock_item)
             has_water_heater = False
             wh = build_water_heater_yaml(eq, rule, config)
             if wh:
@@ -1887,6 +1945,14 @@ def generate_actions(eqlogic_store: Dict[int, Dict[str, Any]], config: Discovery
                         "off_cmd_id": int(off_cmd.get("id")),
                     }
 
+        lock_detected = detect_thermostat_lock(eq) if allow_switch else None
+        if lock_detected and all(allows_cmd(rule, cmd, config) for cmd in lock_detected.values()):
+            actions["switch"][f"jeedom_{eq_id}"] = {
+                "state_cmd_id": int(lock_detected["state_cmd"]["id"]),
+                "on_cmd_id": int(lock_detected["on_cmd"]["id"]),
+                "off_cmd_id": int(lock_detected["off_cmd"]["id"]),
+            }
+
         cv = detect_cover(eq) if allow_cover else None
         if cv:
             pos = cv["position_state_cmd"]
@@ -1956,6 +2022,25 @@ def generate_actions(eqlogic_store: Dict[int, Dict[str, Any]], config: Discovery
                     payload["temperature_state_cmd_id"] = int(cl["target_temp_state_cmd"].get("id"))
                 for kind, cmd in (cl.get("target_temp_state_cmds") or {}).items():
                     payload[f"temperature_state_cmd_id_{kind}"] = int(cmd.get("id"))
+                mode_state = cl.get("mode_state_cmd")
+                if mode_state and allows_cmd(rule, mode_state, config):
+                    payload["preset_state_cmd_id"] = int(mode_state["id"])
+                preset_map = {}
+                mode_map = {}
+                for name, cmd in (cl.get("mode_action_cmds") or {}).items():
+                    if not allows_cmd(rule, cmd, config):
+                        continue
+                    command = {"cmd_id": int(cmd["id"])}
+                    if name.strip().casefold() in ("off", "arrêt", "arret"):
+                        mode_map["off"] = command
+                    else:
+                        preset_map[_ha_thermostat_preset(name)] = command
+                        if name.strip().casefold() in ("normal", "confort", "comfort"):
+                            mode_map["heat"] = command
+                if preset_map:
+                    payload["preset"] = preset_map
+                if mode_map:
+                    payload["mode"] = mode_map
                 actions["climate"][f"jeedom_{eq_id}"] = payload
 
         sel = detect_pilot_wire(eq) if (allow_select or allow_pilot) else None

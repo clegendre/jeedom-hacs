@@ -318,6 +318,8 @@ class JeedomHub:
                     state_cmd_ids["current_temperature"] = int(action_config["current_temperature_cmd_id"])
                 if action_config.get("temperature_state_cmd_id") is not None:
                     state_cmd_ids["target_temperature"] = int(action_config["temperature_state_cmd_id"])
+                if action_config.get("preset_state_cmd_id") is not None:
+                    state_cmd_ids["preset"] = int(action_config["preset_state_cmd_id"])
                 for kind in ("hot", "auto", "cold"):
                     key = f"temperature_state_cmd_id_{kind}"
                     if action_config.get(key) is not None:
